@@ -6,6 +6,8 @@ Public surface (see ``/docs``):
 * ``POST /admin/models``     -- upload a classifier artifact and hot-swap it in
 * ``GET  /admin/versions``   -- version registry
 * ``GET  /admin/status``     -- active version, in-flight counts, process states
+* ``GET  /infer/{id}/verify``-- replay a recorded decision with archived weights
+* ``GET  /admin/inferences`` -- recent durable decision records
 * ``GET  /healthz``          -- liveness
 
 The invariants live in ``app/process_manager.py``.  In short: every model
@@ -13,6 +15,11 @@ version runs in its own OS process, at most two such processes exist at once,
 requests are pinned to the version active at admission, and a retired version
 only releases its slot once every inference it actually accepted has finished
 inside its worker -- regardless of whether the client is still waiting.
+
+The traceability invariants live in ``app/audit.py``: the exact candidate bytes
+are archived (content-addressed, fsynced) before a process is started, the
+worker must report the SHA-256 of the file it actually loaded, and every
+successful inference is durably recorded before the API reports success.
 """
 
 from __future__ import annotations
@@ -22,7 +29,6 @@ import contextlib
 import logging
 import multiprocessing
 import os
-import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -31,9 +37,28 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from app.models import ModelValidationError, load_model, save_artifact, validate_artifact
+from app.audit import (
+    STATUS_ARTIFACT_DIGEST_MISMATCH,
+    STATUS_ARTIFACT_INVALID,
+    STATUS_ARTIFACT_MISSING,
+    STATUS_CONSISTENT,
+    STATUS_PREDICTION_MISMATCH,
+    STATUS_RECORD_INCOMPLETE,
+    STATUS_RECORD_MISSING,
+    AuditError,
+    AuditStore,
+    make_record,
+)
+from app.models import (
+    ModelValidationError,
+    VERSION_RE,
+    load_model,
+    save_artifact,
+    validate_artifact,
+)
 from app.process_manager import (
     STATE_DRAINING,
     STATE_IDLE,
@@ -55,11 +80,13 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 
-VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 MODEL_DIR = DATA_DIR / "models"
 STAGING_DIR = DATA_DIR / "staging"
 WORK_DIR = DATA_DIR / "workers"
+# Durable audit trail: one record per successful inference plus a
+# content-addressed archive of the exact weights each version served.
+AUDIT_DIR = Path(os.environ.get("AUDIT_DIR", str(DATA_DIR / "audit")))
 DEFAULT_TIMEOUT_MS = int(os.environ.get("DEFAULT_INFER_TIMEOUT_MS", "5000"))
 MAX_TIMEOUT_MS = 600_000
 # How long an upload may wait for a draining slot to be released before 429.
@@ -118,6 +145,13 @@ class InferResponse(BaseModel):
     score: float
     inference_id: str
     elapsed_ms: float
+    model_sha256: str = Field(
+        ...,
+        description=(
+            "SHA-256 of the exact model file bytes the model process loaded to "
+            "produce this decision; the same value is stored in the audit record."
+        ),
+    )
 
 
 class TimeoutResponse(BaseModel):
@@ -186,6 +220,59 @@ class SwapResult(BaseModel):
     activated_at: float
     test_label: str
     load_seconds: float
+    model_sha256: str = Field(
+        ...,
+        description=(
+            "Digest reported by the model process for the file it actually "
+            "loaded; verified against the archived artifact the API stored."
+        ),
+    )
+    artifact_sha256: str = Field(
+        ..., description="Digest of the archived artifact kept for replay verification."
+    )
+    artifact_path: str = Field(..., description="Durable archive path of the accepted artifact.")
+
+
+class VerifyNotFound(BaseModel):
+    detail: Dict[str, Any]
+
+
+# HTTP status codes offered for each verification outcome.  ``consistent`` and
+# ``prediction_mismatch`` are definitive answers about an existing record, so
+# both are 200 (the body's ``status``/``ok`` carries the verdict); a missing
+# record or missing/altered archived weights make a re-check impossible, so
+# they are 404 / 409.  All bodies share one shape.
+VERIFY_STATUS_CODES = {
+    STATUS_CONSISTENT: 200,
+    STATUS_PREDICTION_MISMATCH: 200,
+    STATUS_RECORD_MISSING: 404,
+    STATUS_RECORD_INCOMPLETE: 409,
+    STATUS_ARTIFACT_MISSING: 409,
+    STATUS_ARTIFACT_DIGEST_MISMATCH: 409,
+    STATUS_ARTIFACT_INVALID: 409,
+}
+
+
+class VerifyResult(BaseModel):
+    inference_id: str
+    ok: bool
+    status: str
+    detail: str
+    record: Optional[Dict[str, Any]]
+    replay: Optional[Dict[str, Any]]
+    artifact_sha256: Optional[str] = None
+    actual_sha256: Optional[str] = None
+
+
+class AuditRecordView(BaseModel):
+    inference_id: str
+    accepted_version: str
+    features: List[float]
+    label: str
+    score: float
+    model_sha256: str
+    created_at: float
+    elapsed_ms: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +286,7 @@ class InferenceService:
         self.registry: Registry
         self.handles: Dict[str, WorkerHandle] = {}
         self.client: Optional[httpx.AsyncClient] = None
+        self.audit = AuditStore(AUDIT_DIR)
         self._drain_task: Optional[asyncio.Task] = None
         self._closing = False
         self._draining: set[str] = set()
@@ -210,6 +298,7 @@ class InferenceService:
     async def startup(self) -> None:
         for path in (DATA_DIR, MODEL_DIR, STAGING_DIR, WORK_DIR):
             path.mkdir(parents=True, exist_ok=True)
+        self.audit.ensure_dirs()
         self._lock_file = open(DATA_DIR / "api.lock", "a+")
         try:
             import fcntl
@@ -288,12 +377,50 @@ class InferenceService:
         return MODEL_DIR / f"{version}.json"
 
     def _persist_artifact(self, version: str, source_path: str) -> None:
-        """Copy the promoted artifact into the durable per-version location."""
+        """Copy the promoted artifact into the durable per-version location.
+
+        Kept for bootstrap convenience only; audit records never reference this
+        mutable path.  Replay verification always uses the content-addressed
+        archive written before activation.
+        """
         target = self._artifact_path(version)
         tmp = target.with_suffix(target.suffix + f".tmp.{os.getpid()}")
         with open(source_path, "rb") as src, open(tmp, "wb") as dst:
             dst.write(src.read())
         os.replace(tmp, target)
+
+    def _archive_source(self, version: str, source_path: str) -> str:
+        """Durably archive the candidate bytes before any process is started.
+
+        No activation may rely on weights that are not archived: if this
+        fails the upload fails, with the current version untouched.
+        """
+        try:
+            with open(source_path, "rb") as src:
+                data = src.read()
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "artifact_unavailable",
+                    "message": f"cannot read candidate artifact: {exc}",
+                },
+            ) from exc
+        try:
+            digest = self.audit.archive_artifact_bytes(data)
+        except AuditError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "artifact_archive_failed",
+                    "message": (
+                        f"candidate weights could not be durably archived, so "
+                        f"version {version!r} was not activated: {exc}"
+                    ),
+                    "active_version": self.registry.active_version(),
+                },
+            ) from exc
+        return digest
 
     async def _reserve_slot(self, version: str) -> str:
         """Reserve a process slot for a candidate, waiting briefly for a drain.
@@ -421,16 +548,31 @@ class InferenceService:
             slot_id: Optional[str] = None
             handle: Optional[WorkerHandle] = None
             committed = False
+            artifact_sha256: Optional[str] = None
             try:
+                # Archive the exact bytes first and bind them to this candidate.
+                # The worker must report this digest from the file it loaded;
+                # otherwise activation is refused.  A candidate whose original
+                # weights are not durably archived is never activated.
+                artifact_sha256 = await asyncio.to_thread(
+                    self._archive_source, version, source_path
+                )
+
                 # Re-check under the lock: a concurrent request may have
                 # registered this version while we waited.
                 slot_id = await self._reserve_slot(version)
+                self.registry.set_artifact(
+                    version,
+                    artifact_sha256,
+                    str(self.audit.artifact_path(artifact_sha256)),
+                )
 
                 handle = WorkerHandle(
                     slot_id=slot_id,
                     version=version,
                     model_path=source_path,
                     work_dir=str(WORK_DIR),
+                    expected_sha256=artifact_sha256,
                 )
                 self.handles[version] = handle
                 handle.spawn(
@@ -460,6 +602,25 @@ class InferenceService:
                         detail={
                             "error": "candidate_load_failed",
                             "message": reason,
+                            "fallback_version": self.registry.active_version(),
+                        },
+                    )
+                # Defence in depth: the digest check already happened inside
+                # wait_ready, but never promote on an unverified digest.
+                reported = ready.get("model_sha256")
+                if reported != artifact_sha256:
+                    reason = (
+                        "model digest mismatch: worker loaded "
+                        f"{reported!r}, archived artifact is {artifact_sha256}"
+                    )
+                    await self._salvage_candidate(version, handle, reason)
+                    raise HTTPException(
+                        status_code=502,
+                        detail={
+                            "error": "candidate_digest_mismatch",
+                            "message": reason,
+                            "expected_sha256": artifact_sha256,
+                            "reported_sha256": reported,
                             "fallback_version": self.registry.active_version(),
                         },
                     )
@@ -499,9 +660,9 @@ class InferenceService:
                         },
                     ) from exc
                 committed = True
-                # Keep a durable copy of what is now serving.  Staged uploads
-                # are cleaned up by the endpoint; this snapshot is what a
-                # future restart can reload.
+                # Keep a convenience copy under models/<version>.json for
+                # bootstrap reloads.  It is never used for replay: records
+                # reference the immutable content-addressed archive instead.
                 try:
                     self._persist_artifact(version, source_path)
                 except Exception:
@@ -510,11 +671,12 @@ class InferenceService:
                 new_info = self.registry.version_info(version)
                 assert new_info is not None
                 logger.info(
-                    "activated model %s in %s (previous=%s, pid=%s)",
+                    "activated model %s in %s (previous=%s, pid=%s, sha256=%s)",
                     version,
                     slot_id,
                     old_version,
                     handle.pid,
+                    artifact_sha256,
                 )
                 return SwapResult(
                     version=version,
@@ -526,6 +688,9 @@ class InferenceService:
                     activated_at=float(new_info["activated_at"]),
                     test_label=test_body["label"],
                     load_seconds=float(ready.get("load_seconds", 0.0)),
+                    model_sha256=reported,
+                    artifact_sha256=artifact_sha256,
+                    artifact_path=str(self.audit.artifact_path(artifact_sha256)),
                 )
             except HTTPException:
                 raise
@@ -638,8 +803,20 @@ class InferenceService:
                 status_code=503,
                 detail={"error": "worker_missing", "message": f"worker for {version} is gone"},
             )
+        # The digest this version must report.  Pinned with the version at
+        # admission, so it describes the weights this request is served by.
+        expected_sha256 = handle.reported_sha256
+        if not expected_sha256:  # pragma: no cover - handle is ready before admit
+            self.registry.complete_work(version)
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "model_digest_unknown",
+                    "message": f"version {version!r} has no verified model digest",
+                },
+            )
 
-        payload: Dict[str, Any] = {"features": features}
+        payload: Dict[str, Any] = {"features": features, "request_token": uuid.uuid4().hex}
         if slow_ms:
             payload["slow_ms"] = slow_ms
         inference_id = uuid.uuid4().hex
@@ -647,7 +824,9 @@ class InferenceService:
         # Shield the worker call from this request's timeout/cancellation.  The
         # in-flight counter must only clear when the model process is actually
         # done; a 504 or disconnected client must not fake completion.
-        task = asyncio.create_task(self._proxy_inference(version, handle, payload))
+        task = asyncio.create_task(
+            self._proxy_inference(version, handle, payload, expected_sha256)
+        )
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
@@ -667,12 +846,15 @@ class InferenceService:
                 detail={
                     "error": "inference_timeout",
                     "version": version,
+                    "inference_id": inference_id,
                     "timeout_ms": timeout_ms,
                     "elapsed_ms": round(elapsed, 3),
                     "note": (
                         "The client stopped waiting, but the model process continues "
                         "the computation; its slot is not released until that work "
-                        "actually finishes."
+                        "actually finishes.  The result is not recorded because no "
+                        "success was returned; query by inference_id will report "
+                        "record_missing."
                     ),
                 },
             )
@@ -692,16 +874,51 @@ class InferenceService:
             ) from exc
 
         elapsed = (time.perf_counter() - started) * 1000.0
+        # The record is durable before success is reported.  If it cannot be
+        # persisted the request fails (never a half-written record) and the
+        # caller can retry; the worker's slot has already been released by the
+        # proxy's ``finally``, so this is not holding the drain gate.
+        try:
+            record = make_record(
+                inference_id=inference_id,
+                accepted_version=version,
+                features=features,
+                label=str(result["label"]),
+                score=float(result["score"]),
+                model_sha256=expected_sha256,
+                elapsed_ms=elapsed,
+            )
+            await asyncio.to_thread(self.audit.write_record, record)
+        except (AuditError, ValueError, TypeError) as exc:
+            logger.error("inference %s not recorded: %s", inference_id, exc)
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "audit_write_failed",
+                    "version": version,
+                    "inference_id": inference_id,
+                    "message": (
+                        "the decision could not be durably recorded, so it is not "
+                        f"reported as successful: {exc}"
+                    ),
+                },
+            ) from exc
+
         return InferResponse(
             version=version,
             label=result["label"],
             score=float(result["score"]),
             inference_id=inference_id,
             elapsed_ms=round(elapsed, 3),
+            model_sha256=expected_sha256,
         )
 
     async def _proxy_inference(
-        self, version: str, handle: WorkerHandle, payload: Dict[str, Any]
+        self,
+        version: str,
+        handle: WorkerHandle,
+        payload: Dict[str, Any],
+        expected_sha256: str,
     ) -> Dict[str, Any]:
         try:
             assert self.client is not None
@@ -710,7 +927,21 @@ class InferenceService:
                 raise RuntimeError(
                     f"worker {version} returned HTTP {resp.status_code}: {resp.text[:300]}"
                 )
-            return resp.json()
+            body = resp.json()
+            # The decision is only trustworthy if the process that produced it
+            # says it loaded exactly the bytes the API archived for this version.
+            if body.get("model_sha256") != expected_sha256:
+                raise RuntimeError(
+                    f"worker {version} reported model digest "
+                    f"{body.get('model_sha256')!r}, expected {expected_sha256!r}"
+                )
+            if body.get("version") != version:
+                raise RuntimeError(
+                    f"worker answered as version {body.get('version')!r}, expected {version!r}"
+                )
+            if body.get("request_token") != payload.get("request_token"):
+                raise RuntimeError("worker response did not match the request token")
+            return body
         finally:
             # Runs once, when the worker call actually settles.  This is the
             # only place a request leaves the drain gate.
@@ -803,7 +1034,14 @@ app = FastAPI(
         "`timeout_seconds`) bounds the *client wait only*: on expiry you get 504 "
         "while the worker keeps working and keeps its slot.\n"
         "* `GET /admin/status` shows the active version, in-flight counts and each "
-        "process slot's state (`loading` / `active` / `draining` / `idle`).\n\n"
+        "process slot's state (`loading` / `active` / `draining` / `idle`).\n"
+        "* Every successful `POST /infer` is durably recorded *before* it is "
+        "returned (id, accepted version, features, label, score and the SHA-256 of "
+        "the model file the process actually loaded). "
+        "`GET /infer/{inference_id}/verify` replays that decision with the "
+        "archived original weights and reports `consistent`, "
+        "`prediction_mismatch`, `record_missing`, `record_incomplete`, "
+        "`artifact_missing`, `artifact_digest_mismatch` or `artifact_invalid`.\n\n"
         "**Demos**\n"
         "- Slow inference: `POST /infer` with `slow_ms: 3000`, `timeout_ms: 200`, "
         "then watch `/admin/status` and try uploading another version: while the "
@@ -811,7 +1049,11 @@ app = FastAPI(
         "- Load failure: upload with `simulate_load_failure: true` (or malformed "
         "weights). You get 502 and the old version remains active.\n"
         "- Capacity: trigger a slow in-flight request, swap once, then try a third "
-        "upload -> 429 until the slow work finishes and the slot is released."
+        "upload -> 429 until the slow work finishes and the slot is released.\n"
+        "- Traceability: infer (note `inference_id`), swap versions, then "
+        "`GET /infer/<id>/verify` -> `consistent`. Delete a record file or the "
+        "archived artifact under `/data/audit` and call it again to see the "
+        "distinct failure statuses."
     ),
     lifespan=lifespan,
 )
@@ -922,3 +1164,84 @@ def versions() -> Dict[str, Any]:
 )
 def status() -> StatusView:
     return service.status()
+
+
+@app.get(
+    "/infer/{inference_id}/verify",
+    response_model=VerifyResult,
+    responses={
+        200: {
+            "description": (
+                "Record exists and replay ran. Check ``status``: ``consistent`` or "
+                "``prediction_mismatch``."
+            )
+        },
+        404: {"model": VerifyNotFound, "description": "No record for that inference id"},
+        409: {
+            "model": VerifyNotFound,
+            "description": (
+                "Record exists but cannot be replayed: incomplete record or missing / "
+                "altered / invalid archived weights"
+            ),
+        },
+    },
+    tags=["audit"],
+    summary="Re-check a returned decision against the archived original weights",
+)
+def verify_inference(inference_id: str) -> JSONResponse:
+    """Recompute a recorded decision with the archived original weights.
+
+    This is read-only: it never spawns a model process and works after the
+    serving version has been drained or the API restarted.  Every outcome is
+    reported in ``status``:
+
+    ``consistent``, ``prediction_mismatch``, ``record_missing``,
+    ``record_incomplete``, ``artifact_missing``, ``artifact_digest_mismatch``,
+    ``artifact_invalid``.
+    """
+    result = service.audit.verify(inference_id)
+    body = result.as_dict()
+    return JSONResponse(
+        content=body,
+        status_code=VERIFY_STATUS_CODES.get(result.status, 409),
+    )
+
+
+@app.get(
+    "/admin/inferences",
+    response_model=List[AuditRecordView],
+    tags=["audit"],
+    summary="Recent durable inference records (newest first)",
+)
+def list_inferences(limit: int = 50) -> List[AuditRecordView]:
+    limit = max(1, min(int(limit), 500))
+    return [AuditRecordView(**record) for record in service.audit.list_records(limit)]
+
+
+@app.get(
+    "/admin/inferences/{inference_id}",
+    response_model=AuditRecordView,
+    responses={
+        404: {"description": "No durable record for that inference id"},
+        409: {"description": "Record exists but is incomplete"},
+    },
+    tags=["audit"],
+    summary="The durable record behind one returned decision",
+)
+def get_inference(inference_id: str) -> AuditRecordView:
+    record, problem = service.audit.read_record(inference_id)
+    if record is None:
+        status_code = 404 if "no record" in problem or "not a valid id" in problem else 409
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "error": (
+                    STATUS_RECORD_MISSING
+                    if status_code == 404
+                    else STATUS_RECORD_INCOMPLETE
+                ),
+                "inference_id": inference_id,
+                "message": problem,
+            },
+        )
+    return AuditRecordView(**record)

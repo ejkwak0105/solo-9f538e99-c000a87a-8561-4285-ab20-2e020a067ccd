@@ -7,6 +7,8 @@ services:
       - "8000:8000"
     environment:
       DATA_DIR: /data
+      # Durable decision records and the content-addressed weights archive.
+      AUDIT_DIR: /data/audit
       DEFAULT_INFER_TIMEOUT_MS: "5000"
       # A draining version is allowed to delay the next upload this long
       # before the upload is refused with 429.

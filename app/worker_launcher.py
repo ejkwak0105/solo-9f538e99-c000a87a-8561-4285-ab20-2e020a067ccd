@@ -118,10 +118,10 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(args.control_dir, exist_ok=True)
 
     try:
-        from app.models import load_model
+        from app.models import load_model_with_digest
 
         started = time.time()
-        model = load_model(args.model_path, version=args.version)
+        model, model_sha256 = load_model_with_digest(args.model_path, version=args.version)
         load_seconds = time.time() - started
     except Exception as exc:  # report load failure instead of dying silently
         _write_json_atomic(
@@ -132,7 +132,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from app.worker import create_worker_app
 
-    app = create_worker_app(args.version, args.slot_id, args.model_path)
+    app = create_worker_app(
+        args.version,
+        args.slot_id,
+        args.model_path,
+        model=model,
+        model_sha256=model_sha256,
+    )
 
     try:
         return asyncio.run(
@@ -146,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
                     "n_features": model.n_features,
                     "n_classes": model.n_classes,
                     "load_seconds": round(load_seconds, 3),
+                    # The digest of the exact bytes this process loaded.  The
+                    # API refuses to activate a candidate whose reported digest
+                    # differs from the artifact it archived.
+                    "model_sha256": model_sha256,
+                    "model_path": os.path.abspath(args.model_path),
                 },
             )
         )

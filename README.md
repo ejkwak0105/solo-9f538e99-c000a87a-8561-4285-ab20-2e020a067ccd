@@ -6,12 +6,15 @@ are replaced online — without dropping accepted inference and without ever
 running a third model process.
 
 ```
-POST /infer           classify a feature vector (with optional client timeout)
-POST /admin/models    upload weights/bias/labels and hot-swap the model in
-GET  /admin/versions  version registry
-GET  /admin/status    active version, in-flight counts, per-process state
-GET  /healthz         liveness
-GET  /docs            Swagger UI (interactive; shows every field)
+POST /infer                    classify a feature vector (with optional client timeout)
+POST /admin/models             upload weights/bias/labels and hot-swap the model in
+GET  /admin/versions           version registry
+GET  /admin/status             active version, in-flight counts, per-process state
+GET  /infer/{id}/verify        re-check a returned decision against archived weights
+GET  /admin/inferences         recent durable decision records
+GET  /admin/inferences/{id}    one durable decision record
+GET  /healthz                  liveness
+GET  /docs                     Swagger UI (interactive; shows every field)
 ```
 
 ## Running it
@@ -65,6 +68,58 @@ else is rejected with 422 before a process is started.
 | `expected_active_version` | optimistic guard; 409 if the active version changed |
 | `slow_load_ms` | demo: delay worker readiness to watch the old version serve |
 | `simulate_load_failure` | demo: make the new worker report a load failure |
+
+## Decision traceability (inference records and re-checks)
+
+A QC auditor has to re-check a classification **after** the model was swapped
+or the API was restarted. Every successful `/infer` therefore returns:
+
+| field | meaning |
+| --- | --- |
+| `inference_id` | stable id for this decision, used by the verify endpoint |
+| `version` | accepted version (pinned at admission) |
+| `features`, `label`, `score` | the decision itself |
+| `model_sha256` | SHA-256 of the **exact model file bytes** the worker loaded |
+| `elapsed_ms` | wall time of the call |
+
+The API and the model process agree on that digest through a handshake:
+
+1. Before a candidate process is started, the API fsyncs the uploaded bytes to
+   a content-addressed archive `DATA_DIR/audit/artifacts/<sha256>.json` and
+   binds that digest to the candidate in the registry. If archiving fails the
+   upload fails and the current version keeps serving — **weights that are not
+   reliably archived are never activated**.
+2. The worker hashes the same byte string it parses (`load_model_with_digest`),
+   reports the digest in its ready handshake and in every `/infer` response.
+   A mismatch (or a missing digest) fails the candidate with 502 and frees its
+   slot; the old version keeps serving. Every inference response is also
+   re-checked against the digest pinned when the request was admitted.
+3. Before `/infer` returns 200, one record is written durably to
+   `DATA_DIR/audit/records/<inference_id>.json` (temp file + fsync + atomic
+   rename + directory fsync) and read back/validated. If that fails the request
+   returns **500 `audit_write_failed`**, never a success, and leaves **no**
+   half-written record. A 504 (client timeout) has no result, so it records
+   nothing; the `inference_id` in its detail verifies as `record_missing`.
+
+`GET /infer/{inference_id}/verify` re-runs the classifier offline with the
+archived original weights (no model process is spawned) and reports:
+
+| `status` | HTTP | meaning |
+| --- | --- | --- |
+| `consistent` | 200 | replay label and score match the record and the digest verifies |
+| `prediction_mismatch` | 200 | record exists but replay disagrees (label, score or feature width) |
+| `record_missing` | 404 | no durable record for that id |
+| `record_incomplete` | 409 | record file is truncated/corrupt or a required field is missing |
+| `artifact_missing` | 409 | archived original weights for the record are gone |
+| `artifact_digest_mismatch` | 409 | archived bytes no longer hash to the recorded `model_sha256` |
+| `artifact_invalid` | 409 | archived bytes hash correctly but do not parse as an artifact |
+
+The body always carries `ok`, `status`, `detail`, the original `record`, and
+(for replayable cases) a `replay` block with the recomputed label/score and the
+digest. Because the archive is content-addressed and independent of the
+registry, verification works after the serving version has been drained and
+after an API restart. Records can be listed with `GET /admin/inferences` and
+fetched with `GET /admin/inferences/{id}`.
 
 ## The guarantees and how they are enforced
 
@@ -129,8 +184,16 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
    becomes active and the slow version goes `draining`. A third upload returns
    429 while the slow computation still runs. After it finishes the slot is
    released and the upload succeeds.
+4. **Re-check a returned decision.** Run `/infer`, keep `inference_id`, swap
+   versions (optionally twice, so the serving process is drained), then
+   `GET /infer/<inference_id>/verify` → `consistent` with the archived original
+   weights. Delete a record file under `DATA_DIR/audit/records` → `404
+   record_missing`; delete an archived artifact under
+   `DATA_DIR/audit/artifacts` → `409 artifact_missing`; alter its bytes →
+   `409 artifact_digest_mismatch`; edit the recorded label → `200
+   prediction_mismatch`.
 
-`python examples/demo.py <base-url>` runs all three end to end.
+`python examples/demo.py <base-url>` runs all four end to end.
 
 ## Observations from the smoke runs
 
@@ -145,15 +208,18 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
 
 ```
 app/
-  main.py             API, swap orchestration, drain loop, status
+  main.py             API, swap orchestration, drain loop, status, records
   process_manager.py  shared registry/state machine + worker process handles
-  worker.py           per-versionHTTP server (one process per version)
-  worker_launcher.py  process entry point: load artifact, bind, serve, handshake
-  models.py           artifact validation, NumPy scoring
+  worker.py           per-version HTTP server (one process per version)
+  worker_launcher.py  process entry point: load artifact, report digest, serve
+  models.py           artifact validation, NumPy scoring, digest loading
+  audit.py            durable inference records + offline replay verification
 tests/
   test_models.py          artifact validation + scoring
-  test_registry.py        state machine, claims, drain gate, crash reclaim
-  test_api_integration.py real API + real worker processes
+  test_registry.py        state machine, claims, drain gate, crash reclaim, digests
+  test_audit.py           record durability, archive integrity, every verify status
+  test_api_integration.py real API + real worker processes (incl. restart re-check)
+  test_activation_guards.py load-failure fallback and audit-write failure
 examples/
   demo.py, models/*.json
 ```
@@ -163,6 +229,7 @@ examples/
 | env var | default | meaning |
 | --- | --- | --- |
 | `DATA_DIR` | `/data` | models, staging, worker control dirs, instance lock |
+| `AUDIT_DIR` | `$DATA_DIR/audit` | durable decision records and content-addressed artifact archive |
 | `DEFAULT_INFER_TIMEOUT_MS` | `5000` | client wait when `timeout_ms` is omitted |
 | `SWAP_WAIT_SECONDS` | `3` | how long an upload waits for a draining slot before 429 |
 | `SHUTDOWN_GRACE_SECONDS` | `20` | how long shutdown waits for in-flight work |

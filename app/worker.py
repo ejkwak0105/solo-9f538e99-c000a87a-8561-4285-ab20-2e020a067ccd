@@ -13,13 +13,13 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from app.models import Model, load_model
+from app.models import Model, load_model_with_digest
 
 
 class InferRequest(BaseModel):
@@ -30,6 +30,11 @@ class InferRequest(BaseModel):
         le=600_000,
         description="Artificial delay (demo hook) to exercise slow inference / timeouts",
     )
+    request_token: str = Field(
+        "",
+        max_length=128,
+        description="Opaque API-supplied id echoed back so the caller can correlate the call",
+    )
 
 
 class InferResponse(BaseModel):
@@ -38,6 +43,8 @@ class InferResponse(BaseModel):
     score: float
     inference_id: str
     elapsed_ms: float
+    model_sha256: str
+    request_token: str = ""
 
 
 class StatusResponse(BaseModel):
@@ -52,10 +59,28 @@ class StatusResponse(BaseModel):
     n_features: int
     n_classes: int
     labels: List[str]
+    model_sha256: str
+    model_path: str
 
 
-def create_worker_app(version: str, slot_id: str, model_path: str) -> FastAPI:
-    model: Model = load_model(model_path, version=version)
+def create_worker_app(
+    version: str,
+    slot_id: str,
+    model_path: str,
+    model: Optional[Model] = None,
+    model_sha256: Optional[str] = None,
+) -> FastAPI:
+    # The launcher normally hands in the already-loaded model and the digest
+    # computed from the same byte string, so the digest reported to the API
+    # describes exactly the weights that are serving.  When loaded here, both
+    # come from one read for the same reason.
+    if model is None or model_sha256 is None:
+        model, computed_digest = load_model_with_digest(model_path, version=version)
+        if model_sha256 is not None and model_sha256 != computed_digest:
+            raise RuntimeError(
+                f"model file {model_path} changed between digesting and loading"
+            )
+        model_sha256 = computed_digest
 
     app = FastAPI(
         title=f"QC classifier worker {version}",
@@ -87,6 +112,8 @@ def create_worker_app(version: str, slot_id: str, model_path: str) -> FastAPI:
             n_features=model.n_features,
             n_classes=model.n_classes,
             labels=list(model.labels),
+            model_sha256=model_sha256 or "",
+            model_path=model_path,
         )
 
     @app.post("/infer", response_model=InferResponse)
@@ -119,6 +146,8 @@ def create_worker_app(version: str, slot_id: str, model_path: str) -> FastAPI:
                 score=score,
                 inference_id=inference_id,
                 elapsed_ms=round(elapsed, 3),
+                model_sha256=model_sha256,
+                request_token=req.request_token,
             )
         finally:
             with counter_lock:

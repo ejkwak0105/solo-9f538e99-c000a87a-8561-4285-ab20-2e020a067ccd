@@ -18,7 +18,7 @@ COPY examples ./examples
 # budget.  A second instance against the same data directory is rejected by a
 # startup file lock, so do not add uvicorn/gunicorn workers.
 RUN useradd --create-home --uid 10001 qc \
-    && mkdir -p /data/models /data/staging /data/workers \
+    && mkdir -p /data/models /data/staging /data/workers /data/audit/records /data/audit/artifacts \
     && chown -R qc:qc /data /app
 USER qc
 

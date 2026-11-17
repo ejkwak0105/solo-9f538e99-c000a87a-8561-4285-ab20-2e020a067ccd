@@ -8,6 +8,7 @@ until the worker has actually finished.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -74,6 +75,10 @@ class ApiServer:
         raise TimeoutError("API did not start:\n" + self._tail())
 
     def __exit__(self, *exc) -> None:
+        self.stop()
+        self.log.close()
+
+    def stop(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
             os.killpg(os.getpgid(self.proc.pid), 15)
             try:
@@ -81,6 +86,7 @@ class ApiServer:
             except subprocess.TimeoutExpired:
                 os.killpg(os.getpgid(self.proc.pid), 9)
                 self.proc.wait(10)
+        self.proc = None
         # Any model workers belong to their own process groups; the API stops
         # them on shutdown, but reap stragglers that could poison later tests.
         subprocess.run(
@@ -89,7 +95,11 @@ class ApiServer:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self.log.close()
+
+    def restart(self) -> None:
+        """Stop the API and start a fresh process against the same data dir."""
+        self.stop()
+        self.__enter__()
 
     def _tail(self) -> str:
         self.log.flush()
@@ -373,3 +383,148 @@ def test_12_no_model_after_shutdown(api):
     assert httpx.get(f"{api.base}/healthz", timeout=5).status_code == 200
     assert httpx.get(f"{api.base}/docs", timeout=5).status_code == 200
     assert httpx.get(f"{api.base}/openapi.json", timeout=5).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Decision traceability: durable records + replay verification
+# ---------------------------------------------------------------------------
+
+
+def verify(api: ApiServer, inference_id: str):
+    return httpx.get(f"{api.base}/infer/{inference_id}/verify", timeout=10.0)
+
+
+def audit_records(api: ApiServer):
+    return httpx.get(f"{api.base}/admin/inferences", timeout=5.0).json()
+
+
+def test_13_success_records_complete_decision(api):
+    wait_for(lambda: status(api)["slots_in_use"] == 1, timeout=10)
+    resp = infer(api, [0.9, 0.1])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(body["inference_id"]) == 32
+    assert len(body["model_sha256"]) == 64
+
+    record = httpx.get(
+        f"{api.base}/admin/inferences/{body['inference_id']}", timeout=5.0
+    )
+    assert record.status_code == 200, record.text
+    doc = record.json()
+    assert doc["inference_id"] == body["inference_id"]
+    assert doc["accepted_version"] == body["version"]
+    assert doc["features"] == [0.9, 0.1]
+    assert doc["label"] == body["label"]
+    assert doc["score"] == pytest.approx(body["score"])
+    assert doc["model_sha256"] == body["model_sha256"]
+
+    uploaded = httpx.get(f"{api.base}/admin/versions", timeout=5.0).json()
+    active = next(v for v in uploaded["versions"] if v["version"] == body["version"])
+    # The record digest is the digest of the archived artifact for that version.
+    assert active["artifact_sha256"] == body["model_sha256"]
+    archived = Path(active["artifact_path"])
+    assert archived.is_file()
+
+    listed = audit_records(api)
+    assert any(item["inference_id"] == body["inference_id"] for item in listed)
+
+
+def test_14_verify_replays_after_version_retired(api):
+    # Capture a decision on the current version, then replace it so the
+    # serving process has been drained before the re-check happens.
+    resp = infer(api, [0.9, 0.1])
+    assert resp.status_code == 200, resp.text
+    old = resp.json()
+    wait_for(lambda: status(api)["slots_in_use"] == 1, timeout=10)
+
+    swap = upload(api, artifact(f"after-{uuid.uuid4().hex[:8]}", W_B, [0.0, 0.0], LABELS))
+    assert swap.status_code == 201, swap.text
+    wait_for(lambda: status(api)["slots_in_use"] == 1, timeout=15)
+    st = status(api)
+    retired = next(v for v in st["versions"] if v["version"] == old["version"])
+    assert retired["state"] == "retired"
+    assert retired["process_state"] == "idle"
+
+    result = verify(api, old["inference_id"])
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    assert payload["status"] == "consistent"
+    assert payload["ok"] is True
+    assert payload["replay"]["label"] == old["label"]
+    assert payload["replay"]["score"] == pytest.approx(old["score"])
+    assert payload["replay"]["model_sha256"] == old["model_sha256"]
+
+
+def test_15_verify_distinguishes_failures(api):
+    # Missing record.
+    missing = verify(api, "does-not-exist-" + uuid.uuid4().hex[:8])
+    assert missing.status_code == 404
+    assert missing.json()["status"] == "record_missing"
+
+    resp = infer(api, [0.9, 0.1])
+    assert resp.status_code == 200, resp.text
+    iid = resp.json()["inference_id"]
+    recorded = httpx.get(f"{api.base}/admin/inferences/{iid}", timeout=5.0).json()
+    digest = recorded["model_sha256"]
+    artifact = api.data_dir / "audit" / "artifacts" / f"{digest}.json"
+    record = api.data_dir / "audit" / "records" / f"{iid}.json"
+    original_artifact = artifact.read_bytes()
+    original_record = record.read_bytes()
+
+    # Altered archived weights: digest mismatch, not a prediction verdict.
+    artifact.write_bytes(original_artifact.replace(b"1.0", b"7.0"))
+    altered = verify(api, iid)
+    assert altered.status_code == 409
+    assert altered.json()["status"] == "artifact_digest_mismatch"
+
+    # Missing archived weights.
+    artifact.unlink()
+    gone = verify(api, iid)
+    assert gone.status_code == 409
+    assert gone.json()["status"] == "artifact_missing"
+
+    # Incomplete record.
+    record.write_bytes(b'{"inference_id": "' + iid.encode() + b'"')
+    incomplete = verify(api, iid)
+    assert incomplete.status_code == 409
+    assert incomplete.json()["status"] == "record_incomplete"
+
+    # Record present but disagrees with the replay.
+    doc = json.loads(original_record)
+    doc["label"] = "definitely-not-the-label"
+    record.write_bytes(json.dumps(doc).encode())
+    artifact.write_bytes(original_artifact)
+    mismatch = verify(api, iid)
+    assert mismatch.status_code == 200
+    payload = mismatch.json()
+    assert payload["status"] == "prediction_mismatch"
+    assert payload["ok"] is False
+    assert payload["replay"]["label"] == recorded["label"]
+
+    # Restoring both returns to a consistent verdict.
+    record.write_bytes(original_record)
+    restored = verify(api, iid)
+    assert restored.status_code == 200
+    assert restored.json()["status"] == "consistent"
+
+
+def test_16_timed_out_inference_is_not_recorded(api):
+    resp = infer(api, [0.9, 0.1], timeout_ms=100, slow_ms=2000)
+    assert resp.status_code == 504, resp.text
+    detail = resp.json()["detail"]
+    # The API reports the id it would have used, but no success was returned.
+    assert verify(api, detail["inference_id"]).json()["status"] == "record_missing"
+    wait_for(lambda: status(api)["total_in_flight"] == 0, timeout=15)
+
+
+def test_17_records_survive_api_restart(api):
+    """Records and archives survive an API restart; old versions stay checkable."""
+    resp = infer(api, [0.9, 0.1])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    api.restart()
+    assert verify(api, body["inference_id"]).json()["status"] == "consistent"
+    # Nothing is active after a bare restart, so no new record can appear.
+    assert infer(api, [0.9, 0.1]).status_code == 503
+    assert httpx.get(f"{api.base}/admin/inferences", timeout=5.0).status_code == 200

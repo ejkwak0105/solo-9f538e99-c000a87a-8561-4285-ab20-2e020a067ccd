@@ -5,12 +5,15 @@ Usage::
 
     python examples/demo.py [BASE_URL]
 
-Covers the three scenarios reviewers care about:
+Covers the three operating scenarios reviewers care about, plus the
+traceability workflow:
 
 1. normal inference, then a successful hot swap;
 2. a failed candidate load (old version keeps serving);
 3. slow inference with a client timeout, followed by a swap and a third
-   upload that is refused until the slow work finishes and the slot is freed.
+   upload that is refused until the slow work finishes and the slot is freed;
+4. re-checking returned decisions by ``inference_id`` -- including one made on
+   a version that has since been drained -- with the archived original weights.
 """
 
 from __future__ import annotations
@@ -28,6 +31,8 @@ W2 = [[0.3, 1.1, -0.2, 0.1], [1.3, -0.3, 0.1, -0.2], [-0.4, 0.2, 0.9, 0.7]]
 FEATURES = [0.7, 0.2, 0.1, 0.5]
 
 client = httpx.Client(base_url=BASE, timeout=60.0)
+# inference ids kept for the re-check step, keyed by the version that served them
+recorded: dict[str, str] = {}
 
 
 def show(label, resp):
@@ -53,15 +58,32 @@ def artifact(version, weights, **extra):
     return {"version": version, "weights": weights, "bias": [0.0, 0.0, 0.0], "labels": LABELS, **extra}
 
 
+def remember(resp) -> None:
+    if resp.status_code == 200:
+        body = resp.json()
+        recorded[body["version"]] = body["inference_id"]
+
+
+def verify(inference_id: str) -> None:
+    resp = client.get(f"/infer/{inference_id}/verify")
+    body = resp.json()
+    replay = body.get("replay") or {}
+    print(
+        f"  verify {inference_id[:8]} ({body['status']}) {resp.status_code}: "
+        f"label={replay.get('label')!r} score={replay.get('score')!r} "
+        f"sha256={str(body.get('artifact_sha256'))[:12]}"
+    )
+
+
 def main() -> int:
     print("\n== 0. baseline load ==")
     show("upload v1", client.post("/admin/models", json=artifact("v1", W1)))
-    show("infer", client.post("/infer", json={"features": FEATURES}))
+    remember(show("infer", client.post("/infer", json={"features": FEATURES})))
     slots()
 
     print("\n== 1. successful hot swap ==")
     show("upload v2", client.post("/admin/models", json=artifact("v2", W2)))
-    show("infer after swap", client.post("/infer", json={"features": FEATURES}))
+    remember(show("infer after swap", client.post("/infer", json={"features": FEATURES})))
     slots()
 
     print("\n== 2. failed candidate load leaves v2 active ==")
@@ -71,7 +93,7 @@ def main() -> int:
             "/admin/models", json=artifact("bad-load", W1, simulate_load_failure=True)
         ),
     )
-    show("infer (still v2)", client.post("/infer", json={"features": FEATURES}))
+    remember(show("infer (still v2)", client.post("/infer", json={"features": FEATURES})))
     show(
         "upload invalid artifact",
         client.post("/admin/models", json=artifact("broken", [[1.0, 2.0]])),
@@ -91,7 +113,7 @@ def main() -> int:
     show("upload v3", client.post("/admin/models", json=artifact("v3", W1)))
     slots()
     show("upload v4 (third process)", client.post("/admin/models", json=artifact("v4", W2)))
-    show("infer (v3 already serving)", client.post("/infer", json={"features": FEATURES}))
+    remember(show("infer (v3 already serving)", client.post("/infer", json={"features": FEATURES})))
 
     print("\n== 5. wait for the slow work to finish; slot is released ==")
     deadline = time.time() + 15
@@ -102,6 +124,18 @@ def main() -> int:
         time.sleep(0.5)
     show("upload v4 now", client.post("/admin/models", json=artifact("v4", W2)))
     slots()
+
+    print("\n== 6. re-check returned decisions with archived original weights ==")
+    print(f"  records on file: {len(client.get('/admin/inferences').json())}")
+    for version in ("v1", "v2", "v3"):
+        inference_id = recorded.get(version)
+        if inference_id:
+            label = f"verify decision made on {version}"
+            print(f"  {label:<42} {'':>3}")
+            verify(inference_id)
+    # Distinguish a missing record from a decision mismatch.
+    missing = client.get("/infer/does-not-exist/verify")
+    print(f"  verify unknown id: {missing.status_code} {missing.json()['status']}")
     return 0
 
 

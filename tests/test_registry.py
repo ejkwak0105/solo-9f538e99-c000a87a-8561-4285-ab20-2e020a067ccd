@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing
+from pathlib import Path
 
 import pytest
 
+from app.models import sha256_bytes
 from app.process_manager import (
     VERSION_ACTIVE,
     VERSION_FAILED,
@@ -15,6 +18,7 @@ from app.process_manager import (
     NoCapacity,
     Registry,
     SwapConflict,
+    WorkerHandle,
 )
 
 
@@ -212,3 +216,57 @@ def test_dead_active_worker_releases_slot(registry):
     assert registry.active_version() is None
     assert registry.has_capacity()
     assert registry.version_info("v1")["state"] == VERSION_FAILED
+
+
+def test_artifact_binding_requires_archived_digest(registry):
+    _load(registry, "v1")
+    digest = "a" * 64
+    registry.set_artifact("v1", digest, f"/archive/{digest}.json")
+    info = registry.version_info("v1")
+    assert info["artifact_sha256"] == digest
+    assert info["artifact_path"] == f"/archive/{digest}.json"
+
+
+def _ready_handle(tmp_path: Path, expected: str | None) -> WorkerHandle:
+    return WorkerHandle(
+        slot_id="slot-0",
+        version="v1",
+        model_path=str(tmp_path / "m.json"),
+        work_dir=str(tmp_path),
+        expected_sha256=expected,
+    )
+
+
+def test_wait_ready_accepts_matching_digest(tmp_path):
+    digest = sha256_bytes(b"weights")
+    handle = _ready_handle(tmp_path, digest)
+    handle.ready_file = str(tmp_path / "ready.json")
+    Path(handle.ready_file).write_text(
+        json.dumps({"ok": True, "port": 1234, "model_sha256": digest})
+    )
+    ready = handle.wait_ready(timeout=2.0)
+    assert ready["ok"] is True
+    assert handle.port == 1234
+    assert handle.reported_sha256 == digest
+
+
+def test_wait_ready_rejects_mismatched_digest(tmp_path):
+    handle = _ready_handle(tmp_path, "b" * 64)
+    handle.ready_file = str(tmp_path / "ready.json")
+    Path(handle.ready_file).write_text(
+        json.dumps({"ok": True, "port": 1234, "model_sha256": "c" * 64})
+    )
+    ready = handle.wait_ready(timeout=2.0)
+    assert ready["ok"] is False
+    assert "mismatch" in ready["error"]
+    assert ready["reported_sha256"] == "c" * 64
+    assert ready["expected_sha256"] == "b" * 64
+
+
+def test_wait_ready_requires_a_reported_digest(tmp_path):
+    handle = _ready_handle(tmp_path, "b" * 64)
+    handle.ready_file = str(tmp_path / "ready.json")
+    Path(handle.ready_file).write_text(json.dumps({"ok": True, "port": 1234}))
+    ready = handle.wait_ready(timeout=2.0)
+    assert ready["ok"] is False
+    assert "did not report" in ready["error"]

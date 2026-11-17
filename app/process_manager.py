@@ -273,6 +273,23 @@ class Registry:
             info["n_classes"] = int(n_classes)
             self._versions[version] = info
 
+    def set_artifact(
+        self, version: str, artifact_sha256: str, artifact_path: str
+    ) -> None:
+        """Bind a loading candidate to the archived bytes it must load.
+
+        The digest is what the worker process must report after loading; an
+        activation whose reported digest disagrees is refused.
+        """
+        with self._lock:
+            info = self._versions.get(version)
+            if info is None:
+                return
+            info = dict(info)
+            info["artifact_sha256"] = artifact_sha256
+            info["artifact_path"] = artifact_path
+            self._versions[version] = info
+
     def mark_candidate_tested(self, version: str) -> None:
         with self._lock:
             info = self._versions.get(version)
@@ -516,10 +533,13 @@ class WorkerHandle:
         model_path: str,
         work_dir: str,
         host: str = "127.0.0.1",
+        expected_sha256: str | None = None,
     ) -> None:
         self.slot_id = slot_id
         self.version = version
         self.model_path = model_path
+        self.expected_sha256 = expected_sha256
+        self.reported_sha256: str | None = None
         self.host = host
         self.port: Optional[int] = None
         self.pid: Optional[int] = None
@@ -571,13 +591,38 @@ class WorkerHandle:
         self.pid = self._proc.pid
 
     def wait_ready(self, timeout: float = 30.0) -> Dict[str, Any]:
-        """Block until the worker writes its ready handshake or exits."""
+        """Block until the worker writes its ready handshake or exits.
+
+        On a successful handshake the digest the process reports for the file
+        it actually loaded is recorded and, when the caller declared the bytes
+        it expected, verified.  A mismatch is a load failure: the candidate is
+        never promoted on weights the API did not archive.
+        """
         deadline = time.time() + timeout
         while time.time() < deadline:
             ready = _read_json(self.ready_file)
             if ready is not None:
                 if ready.get("ok") and ready.get("port"):
                     self.port = int(ready["port"])
+                if ready.get("ok"):
+                    reported = str(ready.get("model_sha256") or "")
+                    self.reported_sha256 = reported or None
+                    if self.expected_sha256 is not None:
+                        if not reported:
+                            return {
+                                "ok": False,
+                                "error": "worker did not report a model digest",
+                            }
+                        if reported != self.expected_sha256:
+                            return {
+                                "ok": False,
+                                "error": (
+                                    "model digest mismatch: worker loaded "
+                                    f"{reported}, expected {self.expected_sha256}"
+                                ),
+                                "reported_sha256": reported,
+                                "expected_sha256": self.expected_sha256,
+                            }
                 return ready
             if self._proc is not None and self._proc.poll() is not None:
                 raise RuntimeError(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import socket
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,9 +13,26 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+# Version ids become directory names in the artifact archive, so they are
+# deliberately restricted to a conservative, traversal-free alphabet.
+VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
 
 class ModelValidationError(ValueError):
     """The uploaded weights / bias / labels are not a consistent classifier."""
+
+
+def validate_version_id(version: Any) -> str:
+    if not isinstance(version, str) or not VERSION_RE.match(version):
+        raise ModelValidationError(
+            "version must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        )
+    return version
+
+
+def sha256_bytes(data: bytes) -> str:
+    """SHA-256 of the *exact bytes* an artifact was loaded from."""
+    return hashlib.sha256(data).hexdigest()
 
 
 @dataclass
@@ -122,19 +141,42 @@ def save_artifact(path: str, version: str, payload: Dict[str, Any]) -> None:
     os.replace(tmp, target)
 
 
-def load_model(path: str, version: Optional[str] = None) -> Model:
+def load_model_bytes(data: bytes, version: Optional[str] = None) -> Tuple[Model, str]:
+    """Parse an artifact from bytes and return (model, sha256 of those bytes)."""
+    digest = sha256_bytes(data)
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            doc = json.load(fh)
-    except FileNotFoundError as exc:
-        raise ModelValidationError(f"model file not found: {path}") from exc
-    except json.JSONDecodeError as exc:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ModelValidationError(f"model file is not valid JSON: {exc}") from exc
     weights, bias, labels = validate_artifact(doc)
     resolved = version or doc.get("version") or "unknown"
     model = Model(version=resolved, weights=weights, bias=bias, labels=labels)
     if model.n_features == 0:  # pragma: no cover - guarded by validate
         raise ModelValidationError("weights must have at least one feature column")
+    return model, digest
+
+
+def load_model_with_digest(
+    path: str, version: Optional[str] = None
+) -> Tuple[Model, str]:
+    """Load a model and report the SHA-256 of the exact file bytes read.
+
+    The hash is computed over the same byte string that is handed to the
+    parser, so a file rewritten between hashing and parsing cannot make the
+    reported digest disagree with the loaded weights.
+    """
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except FileNotFoundError as exc:
+        raise ModelValidationError(f"model file not found: {path}") from exc
+    except OSError as exc:
+        raise ModelValidationError(f"model file is unreadable: {exc}") from exc
+    return load_model_bytes(data, version=version)
+
+
+def load_model(path: str, version: Optional[str] = None) -> Model:
+    model, _digest = load_model_with_digest(path, version=version)
     return model
 
 
